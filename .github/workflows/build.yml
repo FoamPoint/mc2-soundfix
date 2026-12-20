@@ -1,0 +1,84 @@
+name: Applesauce Sound-Fix bauen
+
+on:
+  workflow_dispatch:
+    inputs:
+      buffers:
+        description: "Audio-Puffer im Vorrat (Original = 2, empfohlen 4, bei weiterem Stottern 6)"
+        default: "4"
+        required: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Applesauce 0.4.1 holen
+        uses: actions/checkout@v4
+        with:
+          repository: johnny901901901/Applesauce
+          ref: ios-v0.4.1
+          submodules: recursive
+
+      - name: Sound-Patch einspielen
+        env:
+          BUFFERS: ${{ github.event.inputs.buffers }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          n = int(os.environ["BUFFERS"])
+          assert 2 <= n <= 12, "buffers muss zwischen 2 und 12 liegen"
+          p = "src/frameworks/audio_toolbox/audio_unit.rs"
+          s = open(p).read()
+          old = "    let remaining_buffers = queued_buffers.saturating_sub(processed_buffers);\n    if remaining_buffers > 1 {"
+          assert s.count(old) == 1, "Stelle im Audio-Code nicht gefunden"
+          s = s.replace(old,
+              "    let remaining_buffers = queued_buffers.saturating_sub(processed_buffers);\n"
+              f"    const TARGET_QUEUED_BUFFERS: i32 = {n};\n"
+              "    if remaining_buffers >= TARGET_QUEUED_BUFFERS {")
+          start = "    let target_frames = (sample_rate\n"
+          end = "    env.mem.free(audio_buffer_list.cast_void());\n"
+          i = s.index(start); j = s.index(end, i) + len(end)
+          body = "\n".join(("    " + l if l.strip() else l) for l in s[i:j].split("\n")).rstrip()
+          dl = "context.DeleteBuffers(al_buffers.len() as i32, al_buffers.as_ptr());"
+          assert body.count(dl) == 1
+          body = body.replace(dl, dl + " al_buffers.clear();")
+          s = (s[:i]
+               + "    let renders_needed = (TARGET_QUEUED_BUFFERS - remaining_buffers).clamp(1, 3);\n"
+               + "    for _ in 0..renders_needed {\n" + body + "\n    }\n"
+               + s[j:])
+          open(p, "w").write(s)
+          print("Patch ok, Puffer =", n)
+          PY
+          git diff --stat
+
+      - name: Werkzeuge installieren
+        run: |
+          brew install ninja boost || true
+          rustup target add aarch64-apple-ios
+          echo "TOUCHHLE_BOOST_ROOT=$(brew --prefix boost)/include" >> "$GITHUB_ENV"
+
+      - name: CMake
+        uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.29.0"
+
+      - name: SDL2 bauen
+        run: sh platform/ios/scripts/build-sdl-shared.sh iphoneos
+
+      - name: HyperHLE-Kern bauen
+        run: sh platform/ios/scripts/build-rust.sh aarch64-apple-ios Release
+
+      - name: In die offizielle Applesauce-IPA einsetzen
+        run: |
+          set -eu
+          curl -L -o orig.ipa https://github.com/johnny901901901/Applesauce/releases/download/ios-v0.4.1/Applesauce-iOS-unsigned.ipa
+          mkdir pkg && cd pkg && unzip -q ../orig.ipa
+          cp -f ../build/rust-ios-native/aarch64-apple-ios/release/libhyperhle_core.dylib Payload/Applesauce.app/Frameworks/libhyperhle_core.dylib
+          zip -qr -y "../Applesauce-SoundFix.ipa" Payload
+          cd .. && ls -l Applesauce-SoundFix.ipa && shasum -a 256 Applesauce-SoundFix.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Applesauce-SoundFix-${{ github.event.inputs.buffers }}
+          path: Applesauce-SoundFix.ipa
